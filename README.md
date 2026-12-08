@@ -1,206 +1,142 @@
-# MergeLens — AI Pull Request Reviewer
+# MergeLens
 
-A GitHub App that automatically reviews pull requests. Install it on a repository and every PR that is opened, updated, or reopened gets an AI-generated code review posted as a comment — grounded in both the diff *and* the surrounding codebase via retrieval-augmented generation.
+An AI pull request reviewer that runs as a GitHub App. Open or update a pull request on an installed repository and MergeLens posts a written review as a comment, then keeps it in a dashboard.
 
-Built as a full SaaS: GitHub OAuth sign-in, a repository dashboard, durable background job processing, usage-based rate limiting, and subscription billing.
+## Features
 
----
+- **Automatic reviews** when a pull request is opened, reopened or gets new commits.
+- **Repository context**: sync a repository from the dashboard and reviews can draw on related code outside the diff.
+- **Coverage notes**: the comment lists skipped files such as lockfiles, and says when the diff was cut to fit.
+- **Review history**: every pull request with its status, and the saved review.
+- **Duplicate protection**: the same commit delivered twice is not queued twice.
+- **Plans**: 5 reviewed pull requests a month on Free, 100 on Pro (Razorpay subscription).
 
 ## How it works
 
-The interesting part of this project is the review pipeline. A GitHub webhook does not block on an LLM call — instead it validates, quota-checks, and hands off to a durable multi-step workflow.
-
-```
-GitHub PR opened/synchronized/reopened
-            │
-            ▼
-  POST /api/github/webhook
-            │  ├─ verify x-hub-signature-256 (HMAC)  →  401 if forged
-            │  ├─ upsert PullRequest row
-            │  └─ canUserReview()?  →  no: mark "rate_limited", stop
-            ▼
-  inngest.send("github/pr.received")
-            │
-            ▼
-  ┌─────────────────────────────────────────────────────┐
-  │  Inngest function: review-pull-request              │
-  │  (each step is retried and resumable independently) │
-  ├─────────────────────────────────────────────────────┤
-  │  1. mark-processing                                 │
-  │  2. breakdown-code      fetch PR files → chunk diff │
-  │  3. save-vectors        upsert → PR namespace       │
-  │  4. wait 10s            let Pinecone index          │
-  │  5. search-repo-context retrieve from codebase ns   │
-  │  6. generate-ai-review  LLM w/ retrieved context    │
-  │  7. post-pr-comment     POST comment to GitHub      │
-  │  8. mark-reviewed       persist review + timestamp   │
-  └─────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    PR[Pull request on GitHub] -->|signed webhook| WH[Webhook route]
+    WH -->|verify, de-duplicate, check quota| Q[Inngest queue]
+    Q --> J[Review job]
+    J -->|fetch diff, chunk| V[(Pinecone)]
+    S[Repo sync job] -->|index codebase| V
+    V -->|diff and related code| LLM[LLM via OpenRouter]
+    LLM --> C[Comment on the PR]
+    LLM --> DB[(PostgreSQL)]
+    DB --> UI[Dashboard]
 ```
 
-### Two-namespace RAG
+The webhook only checks the request and queues work, so GitHub gets an answer without waiting for the model. The review runs as a multi-step background job: if one step fails, it is retried without repeating the steps that already finished.
 
-Reviews are grounded in two separate Pinecone namespaces:
-
-| Namespace | Contents | Populated by |
-|---|---|---|
-| `owner--repo--pr-<n>` | Chunks of this PR's unified diff | The review pipeline, per PR |
-| `owner--repo--codebase` | Chunks of the whole repository | On-demand "Sync" from the dashboard |
-
-The per-PR namespace keeps one PR's diff from contaminating another's retrieval. The codebase namespace is optional but is what lets a review reason about code that *isn't* in the diff — the function only queries it when a completed `RepoSync` row exists for that repository.
-
-Both use Pinecone's integrated embedding: the app upserts raw text records and Pinecone embeds them server-side, so there is no separate embedding call in application code.
-
-### Codebase sync
-
-`repo/sync.requested` triggers a second Inngest function that walks the repo's git tree recursively, keeps indexable source files (allow-listed extensions, under 100 KB, excluding `node_modules/`, `dist/`, `build/`, `.next/`, `generated/`, `vendor/`, capped at 200 files), splits them into 80-line chunks, and upserts in batches of 90. Re-syncing deletes the old namespace first so stale vectors don't linger.
-
-### Billing and quota
-
-Billing state is driven entirely server-side by signed Razorpay webhooks — the client never sets a plan. Free accounts get 5 reviews per month, counted as `PullRequest` rows with `status: "reviewed"` and `reviewedAt` in the current calendar month. Pro gets 100. Over-quota PRs are recorded as `rate_limited` rather than silently dropped.
-
----
+Pinecone holds two kinds of data, kept in separate namespaces: the diff of each pull request, and the indexed codebase of each synced repository.
 
 ## Tech stack
 
-| Layer | Choice |
+| Area | Choice |
 |---|---|
-| Framework | Next.js 16 (App Router, React 19, Server Actions) |
-| Language | TypeScript (strict) |
-| Database | PostgreSQL + Prisma 7 (`prisma-client` generator, `@prisma/adapter-pg` driver adapter — no Rust query engine) |
-| Auth | better-auth, GitHub OAuth, Prisma adapter |
-| Repo access | Octokit GitHub App (JWT + per-installation tokens) |
-| Background jobs | Inngest (durable multi-step functions) |
-| Vector store | Pinecone (integrated embedding) |
-| LLM | OpenRouter via the Vercel AI SDK (`ai` v6) |
-| Billing | Razorpay subscriptions + webhooks |
-| UI | Tailwind CSS v4, shadcn/ui on Base UI, Phosphor icons, TanStack Query |
-
----
+| App | Next.js 16 (App Router), React 19, TypeScript |
+| UI | Tailwind CSS 4, shadcn/ui on Base UI, TanStack Query |
+| Database | PostgreSQL, Prisma 7 |
+| Auth | better-auth with GitHub sign-in |
+| GitHub | Octokit, as a GitHub App |
+| Background jobs | Inngest |
+| Vector search | Pinecone with integrated embedding |
+| AI | OpenRouter (free model router) through the Vercel AI SDK |
+| Payments | Razorpay subscriptions |
 
 ## Getting started
 
-### Prerequisites
+### You need
 
-- Node.js 20+
-- Docker (for local Postgres) or any Postgres instance
-- A tunnel such as [ngrok](https://ngrok.com) — GitHub and Razorpay must reach your machine to deliver webhooks
-- Accounts: [GitHub App](https://github.com/settings/apps), [Pinecone](https://app.pinecone.io), [OpenRouter](https://openrouter.ai), and optionally [Razorpay](https://dashboard.razorpay.com)
+- Node.js 22.18 or newer
+- Docker, or any PostgreSQL database
+- [ngrok](https://ngrok.com) or another tunnel, so GitHub can reach your machine
+- Accounts on [GitHub](https://github.com/settings/apps), [Pinecone](https://app.pinecone.io) and [OpenRouter](https://openrouter.ai); [Razorpay](https://dashboard.razorpay.com) only for paid plans
 
-### 1. Install and configure
-
-```bash
-npm install
-cp .env.example .env     # then fill in every value
-```
-
-See [`.env.example`](./.env.example) for what each variable is and where to get it.
-
-### 2. Database
+### 1. Install
 
 ```bash
-docker compose up -d          # Postgres on host port 5438
-npx prisma migrate dev        # apply the migrations
-npx prisma generate           # REQUIRED — see note below
+git clone https://github.com/sharthak06/MergeLens.git
+cd MergeLens
+npm install              # also generates the Prisma client
+cp .env.example .env
 ```
 
-> **`prisma generate` is not automatic.** The client is emitted to
-> `lib/generated/prisma`, which is gitignored and has no `postinstall` hook,
-> so a fresh clone will fail to type-check or build until you run it.
+[`.env.example`](./.env.example) explains each variable.
 
-### 3. Expose your local server
+### 2. Create a GitHub App
+
+| Setting | Value |
+|---|---|
+| Redirect URI (callback URL) | `http://localhost:3000/api/auth/callback/github` |
+| Setup URL | `http://localhost:3000/api/github/callback` |
+| Webhook URL | `https://<your-tunnel>/api/github/webhook` |
+| Repository permissions | Contents: read. Metadata: read. Pull requests: read and write. Issues: read and write |
+| Events | Pull request |
+
+Put the app's ID, slug, private key, webhook secret and OAuth client ID and secret in `.env`. Set `DEV_TUNNEL_HOST` to your tunnel's host name.
+
+### 3. Create a Pinecone index
+
+Create an index **with integrated embedding**, mapped to a field named `text`. The app sends plain text and Pinecone creates the vectors.
+
+### 4. Set up the database
 
 ```bash
-ngrok http 3000
+docker compose up -d       # PostgreSQL on port 5438
+npx prisma migrate dev
 ```
 
-Set `DEV_TUNNEL_HOST` in `.env` to your tunnel host, then point your
-GitHub App's **Webhook URL** at `https://<tunnel>/api/github/webhook` and its
-**Setup URL** at `https://<tunnel>/api/github/callback`.
+If the Postgres container exits on startup, change `postgres:latest` to `postgres:17` in `docker-compose.yml`.
 
-### 4. Run
+### 5. Run
 
-Three processes, in separate terminals:
+In three terminals:
 
 ```bash
-npm run dev                   # Next.js          → http://localhost:3000
-npx inngest-cli@latest dev    # Inngest dev server → http://localhost:8288
-ngrok http 3000               # webhook tunnel
+npm run dev                   # app: http://localhost:3000
+npx inngest-cli@latest dev    # job dashboard: http://localhost:8288
+ngrok http 3000               # tunnel for webhooks
 ```
 
-Then: sign in with GitHub → **GitHub App** → Install → **Repositories** → optionally **Sync** a repo's codebase → open a PR on it and watch the review appear.
+Sign in with GitHub, install the app on a test repository from the dashboard, optionally sync that repository, then open a pull request.
 
----
+## Scripts
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | Start the development server |
+| `npm run build` | Production build |
+| `npm run lint` | ESLint |
+| `npm run check` | Self-checks for the pure logic (deduplication, status, coverage note, pricing, retry) |
 
 ## Project structure
 
-Organised by feature rather than by technical layer. Each feature owns its
-server logic, actions, components, and types.
+Code is grouped by feature, not by file type.
 
 ```
-app/
-  (auth)/sign-in/              public sign-in route group
-  (protected)/dashboard/       requireAuth() route group
-    github/  repos/  pull-request/  settings/
-  api/
-    auth/[...all]/             better-auth handler
-    github/callback/           GitHub App installation callback
-    github/webhook/            PR events (HMAC verified)
-    github/repos/              paginated installation repositories
-    razorpay/webhook/          subscription lifecycle (HMAC verified)
-    inngest/                   serves the background functions
+app/              pages and API routes
 features/
-  auth/        sign-in actions, session helpers, route guards
-  github/      App client, installation linking, repo listing, webhook handler
-  reviews/     the review pipeline: pr-files, chunking, vectors, prompt, comment
-  repo-sync/   whole-codebase indexing into Pinecone
-  billing/     Razorpay subscriptions, plan state, monthly usage metering
-  dashboard/   shell, sidebar, repo table, settings UI
-  ai/          OpenRouter provider
-  pinecone/    index client
-  inngest/     Inngest client
-lib/
-  auth.ts  auth-client.ts  db.ts  billing.ts  utils.ts
-prisma/
-  schema.prisma  migrations/
-proxy.ts                       Next.js 16's renamed middleware
+  auth/           sign-in and route protection
+  github/         app client, installation, webhook handler
+  reviews/        the review pipeline
+  repo-sync/      codebase indexing
+  billing/        subscriptions and usage limits
+  dashboard/      dashboard UI
+  settings/       plan and profile data
+  ai/ inngest/ pinecone/    service clients
+components/       shared UI components
+lib/              database and auth setup
+prisma/           schema and migrations
+proxy.ts          route guard (Next.js 16's name for middleware)
 ```
 
-### Notes on Next.js 16
+## Limitations
 
-This project targets Next.js 16, where several conventions differ from earlier
-versions — worth knowing before editing:
+This is a portfolio project. **Do not host it for other people yet.**
 
-- **`middleware.ts` is now `proxy.ts`**, exporting a `proxy(request)` function.
-- **`searchParams` and `headers()` are async** and must be awaited.
-- shadcn components are the **Base UI** generation: composition uses
-  `render={<Link/>}` rather than `asChild`.
-
----
-
-## Security notes
-
-- **Both webhook endpoints verify HMAC signatures before parsing.** The raw
-  request body is read as text first, because re-serialising parsed JSON would
-  change the bytes and break signature verification. Comparison uses
-  `timingSafeEqual`.
-- **Plan upgrades are never client-driven.** The checkout handler only shows a
-  toast; the actual plan change happens when Razorpay's signed
-  `subscription.activated` webhook arrives.
-- Protected routes are guarded in three layers: `proxy.ts`, the route-group
-  layout, and each page's own `requireAuth()`.
-
----
-
-## Highlights
-
-- **End-to-end PR review pipeline** — from webhook to posted review comment, fully automated.
-- **Retrieval-augmented reviews** over two isolated Pinecone namespaces (per-PR diff + whole-codebase context).
-- **Durable, resumable background processing** with Inngest — each step retries independently, so a failure mid-review never loses work or double-posts.
-- **HMAC-verified webhooks** (GitHub and Razorpay) with timing-safe comparison, parsing only after verification.
-- **Server-driven subscription billing** and monthly usage metering — plan state is never trusted from the client.
-- **Modern stack** — Next.js 16, React 19, Prisma 7 with driver adapters, better-auth, TypeScript strict mode.
-
-## Roadmap
-
-- Line-anchored review comments (via the GitHub Reviews API) that update in place on re-review
-- Configurable review model and per-repository review rules
+- Linking a GitHub installation and syncing a repository need stronger ownership checks.
+- The monthly limit is not strictly enforced.
+- Very large pull requests are only partly reviewed, or can fail.
+- Reviews are a single summary comment, not line-by-line comments, and each new push adds another.
+- Review quality is not measured, and the free model can differ from one request to the next.
