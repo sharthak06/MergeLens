@@ -56,7 +56,7 @@ Both use Pinecone's integrated embedding: the app upserts raw text records and P
 
 ### Billing and quota
 
-Billing state is driven entirely server-side by signed Razorpay webhooks — the client never sets a plan. Free accounts get 5 reviews per month, counted as `PullRequest` rows with `status: "reviewed"` and `reviewedAt` in the current calendar month. Pro is unlimited. Over-quota PRs are recorded as `rate_limited` rather than silently dropped.
+Billing state is driven entirely server-side by signed Razorpay webhooks — the client never sets a plan. Free accounts get 5 reviews per month, counted as `PullRequest` rows with `status: "reviewed"` and `reviewedAt` in the current calendar month. Pro gets 100. Over-quota PRs are recorded as `rate_limited` rather than silently dropped.
 
 ---
 
@@ -95,14 +95,11 @@ cp .env.example .env     # then fill in every value
 
 See [`.env.example`](./.env.example) for what each variable is and where to get it.
 
-> **Note:** the GitHub App install URL contains a hardcoded app slug in
-> `features/github/utils/github-app.ts`. Change it to your own app's slug.
-
 ### 2. Database
 
 ```bash
 docker compose up -d          # Postgres on host port 5438
-npx prisma migrate dev        # apply the 6 migrations
+npx prisma migrate dev        # apply the migrations
 npx prisma generate           # REQUIRED — see note below
 ```
 
@@ -116,7 +113,7 @@ npx prisma generate           # REQUIRED — see note below
 ngrok http 3000
 ```
 
-Add your tunnel host to `allowedDevOrigins` in `next.config.ts`, then point your
+Set `DEV_TUNNEL_HOST` in `.env` to your tunnel host, then point your
 GitHub App's **Webhook URL** at `https://<tunnel>/api/github/webhook` and its
 **Setup URL** at `https://<tunnel>/api/github/callback`.
 
@@ -143,7 +140,7 @@ server logic, actions, components, and types.
 app/
   (auth)/sign-in/              public sign-in route group
   (protected)/dashboard/       requireAuth() route group
-    github/  repos/  settings/
+    github/  repos/  pull-request/  settings/
   api/
     auth/[...all]/             better-auth handler
     github/callback/           GitHub App installation callback
@@ -205,7 +202,6 @@ versions — worth knowing before editing:
 
 ## Roadmap
 
-- In-app review history and a per-pull-request detail view
 - Line-anchored review comments (via the GitHub Reviews API) that update in place on re-review
 - Configurable review model and per-repository review rules
 
