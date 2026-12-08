@@ -204,10 +204,3 @@ versions — worth knowing before editing:
 
 - Line-anchored review comments (via the GitHub Reviews API) that update in place on re-review
 - Configurable review model and per-repository review rules
-
----
-
-## License
-
-MIT
-
